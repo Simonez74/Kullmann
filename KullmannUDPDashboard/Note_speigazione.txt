@@ -1,0 +1,105 @@
+> in gatewaykullmann sono presenti anche chiamate che utilizzano task esempio CANOpenReadTask utilizzando task non diventa più veloce le letture delle variabili ? altrimenti mi rispieghi bene la logica con cui vengono lette le varie variabili cioè con esempi in base anche ai vari tempi impostati di lettura sul file ini
+
+  Searched for 1 pattern, read 1 file
+
+No, con i task le letture non diventano più veloci. Il limite non è il thread che fa la richiesta, ma il fatto che le richieste al gateway passano una alla volta.
+
+Perché i task non aiutano
+
+CANOpenReadTask (riga 1202 di GetewayKullmann.pas) fa solo questo:
+
+TTask.Run(procedure
+  begin
+    Success := CANOpenReadSync(...);   // la stessa lettura sincrona
+    TThread.Queue(nil, ...callback...);
+  end);
+
+CANOpenReadSync chiama SendAndWaitResponse, che occupa il socket per tutto il tempo tra invio e risposta (riga 871):
+
+FSocketLock.Enter;      // un solo task alla volta passa di qui
+  SendBuffer(Packet);
+  ReceiveBuffer(...);   // attende la risposta
+FSocketLock.Leave;
+
+Se lanci 50 task, il primo prende il socket e gli altri 49 restano in coda ad aspettarlo. Il tempo totale è lo stesso del poller, con in più:
+- Ordine casuale: non sai quale task parte prima, quindi non puoi garantire che il contatore venga letto ogni 100 ms.
+- Thread occupati: il pool di thread resta impegnato ad aspettare il socket.
+- Callback dopo la chiusura: le callback usano Queue(nil, …) e possono arrivare dopo che il frame è stato distrutto, quando chiudi il programma.
+
+Togliere il lock non basterebbe, per tre motivi:
+- tutte le richieste usano BlockNum = 1 e un solo socket, quindi le risposte si mescolerebbero;
+- serve un gateway Kullmann che accetti più richieste contemporanee, e non lo sappiamo;
+- su bus CAN le letture SDO verso lo stesso nodo normalmente vanno una alla volta.
+
+Per sapere se più socket in parallelo aiutano bisogna provarlo sulla macchina.
+
+Come il poller sceglie cosa leggere
+
+A ogni giro il poller:
+1. cerca la variabile con la scadenza più vicina (a parità di scadenza vince quella scritta prima nell'ini);
+2. se la scadenza non è ancora arrivata, aspetta senza usare CPU;
+3. la legge e sposta la sua scadenza in avanti di un intervallo, partendo dalla scadenza teorica e non dalla fine della lettura;
+4. se il valore è cambiato lo invia alla UI; se è un trigger, esegue le regole.
+
+Le variabili con IntervalloMs = 0 non vengono mai lette in ciclo, solo dalle regole.
+
+Esempio 1: il tuo MacchineUDP.ini, gateway che risponde in 5 ms
+
+┌─────────────────────┬────────────┬─────────────────────────────┬──────────────────────┐
+│      Variabile      │ Intervallo │    Richieste per lettura    │ Richieste al secondo │
+├─────────────────────┼────────────┼─────────────────────────────┼──────────────────────┤
+│ 5001 start/stop     │ 200 ms     │ 1                           │ 5                    │
+├─────────────────────┼────────────┼─────────────────────────────┼──────────────────────┤
+│ 1101 n. programma   │ 1000 ms    │ 1                           │ 1                    │
+├─────────────────────┼────────────┼─────────────────────────────┼──────────────────────┤
+│ 1102 nome programma │ 2000 ms    │ 16 (un SubIndex alla volta) │ 8                    │
+├─────────────────────┼────────────┼─────────────────────────────┼──────────────────────┤
+│ 6002 contatore      │ 100 ms     │ 1                           │ 10                   │
+├─────────────────────┼────────────┼─────────────────────────────┼──────────────────────┤
+│ 6001 peso           │ 0          │ solo dalla regola           │ —                    │
+└─────────────────────┴────────────┴─────────────────────────────┴──────────────────────┘
+
+In totale fanno 24 richieste al secondo, cioè 120 ms di lavoro al secondo: il gateway è occupato al 12%.
+
+Cosa succede nel tempo:
+
+t=0     scadono tutte -> 5001 (0-5) -> 1101 (5-10) -> 1102 (10-90, 16 richieste)
+t=90    6002 (doveva partire a 0, parte in ritardo di 90 ms) -> prossima a 100
+t=100   6002 -> prossima 200
+t=200   5001 e 6002 scadono insieme: 5001 (200-205), poi 6002 (205-210)
+t=300   6002
+t=400   5001, 6002
+...
+t=1000  5001, 1101, 6002     (circa 15 ms in tutto)
+t=2000  5001, 1101, 1102 (80 ms), 6002 alle 2090 -> ritardo di 90 ms
+t=2100  6002 di nuovo puntuale (la scadenza resta 2100, non si sposta)
+
+Gli intervalli sono rispettati. L'unico effetto è che ogni 2 secondi il contatore viene letto con circa 90 ms di ritardo, perché in quel momento si sta leggendo la stringa 1102.
+
+Quando cambia il contatore 6002, la regola rilegge subito 6001 (1 richiesta), 1101 (1) e 1102 (16). Sono 18 richieste, circa 90 ms. Ogni pesata quindi costa quasi un ciclo di contatore, e la maggior parte del tempo va nel rileggere il nome programma.
+
+Esempio 2: 50 variabili ogni 100 ms, risposta in 5 ms
+
+- Servirebbero 500 richieste al secondo, ma il gateway ne serve 200.
+- La scadenza più vecchia è sempre quella della variabile letta da più tempo, quindi si leggono a giro: V1, V2 … V50, poi di nuovo V1.
+- Un giro completo dura 50 × 5 = 250 ms. Ogni variabile viene letta ogni circa 250 ms invece di 100. Nessuna resta ferma, ma nessuna rispetta l'ini.
+- Ogni 30 secondi nel log compare INTERVALLI NON RISPETTATI ... V1 100->250 ms ....
+
+Esempio 3: stesso caso, con intervalli diversi
+
+Contatore a 100 ms, 10 variabili di stato a 500 ms, 39 variabili a 5000 ms:
+- richieste al secondo: 10 + 20 + 7,8 ≈ 38;
+- tempo occupato: 38 × 5 ms = 190 ms al secondo, cioè il 19%.
+
+Con le stesse 50 variabili gli intervalli sono rispettati, perché ognuna ha il tempo che le serve davvero.
+
+Esempio 4: una variabile che non risponde
+
+Per ogni tentativo fallito si perdono ReceiveTimeoutMs (200 ms) più la pausa di 50 ms nel ciclo dei tentativi (riga 1181). Ogni volta che quella variabile scade, la coda resta ferma circa 250 ms e anche il contatore a 100 ms salta un turno. Se però falliscono 5 letture di fila, di qualsiasi variabile, il gateway viene considerato offline e si passa a una lettura al secondo.
+
+Cosa conviene fare
+
+1. Avvia l'applicazione sulla macchina e guarda il log. Il messaggio all'avvio dice quanto deve essere veloce il gateway. L'avviso ogni 30 secondi dice quanto ci mette davvero.
+2. Dai intervalli brevi solo a ciò che serve. Il contatore a 100 ms, gli stati a 500–1000 ms, nomi e impostazioni a 2–10 secondi, e 0 per le variabili lette solo dalla regola.
+3. Riduci le variabili a molti SubIndex. Ogni SubIndex è una richiesta separata: 1102 da 16 SubIndex costa quanto 16 variabili.
+4. Fai rileggere alla regola solo le variabili a 0. Si può modificare la regola perché rilegga solo le variabili con intervallo 0 e usi l'ultimo valore letto per le altre. Per 1102 andrebbe bene, perché il nome programma cambia di rado. Ogni pesata passerebbe da 18 richieste a 2. Se vuoi lo aggiungo come opzione nell'ini, per esempio RileggiTutti=0.

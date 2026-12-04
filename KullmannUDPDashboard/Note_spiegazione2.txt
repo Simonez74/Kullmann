@@ -1,0 +1,219 @@
+ il frame.service ha anche un bottone per il close è corretto ? altra cosa ho utilizzato su frame.service FToken : IAliveToken; per aggiornare i dati senza avere errori, è corretto  implementarlo anche su framaMain se se lo implementi ?
+
+● This session is on auto, which now autocompacts near 400k tokens instead of 1m to lower the cost of long sessions. To opt out, run /autocompact 1m.
+
+  Searched for 5 patterns, read 3 files
+
+Il pattern che usi in Frame.Service va bene, ma c'è un errore nel modo in cui il token viene catturato. Lo correggo:
+
+● Update(Frame.Service.pas)
+Added 7 lines
+  LDataLimite: TDate;
+  LThread: TThread;
+  LRigheEliminate: Integer;
+  LToken: IAliveToken;
+begin
+  // Copia LOCALE del token: la closure deve catturare l'interfaccia, non Self.
+  // Scrivendo FToken dentro la closure si legge Self.FToken, cioe' la memoria
+  // del frame: se il frame e' gia' distrutto e' un accesso a memoria liberata.
+  // LToken invece tiene vivo l'oggetto token (conteggio riferimenti) anche
+  // dopo la distruzione del frame, e IsAlive risponde False.
+  LToken := FToken;
+  // Leggo il controllo VCL nel thread principale, NON dentro il task
+  LDataLimite := DeleteOlds_DateTimePicker.Date;
+  BtnDeleteOlds.Enabled := False;
+
+● Update(Frame.Service.pas)
+Added 2 lines, removed 1 line
+      TThread.Queue(nil,
+        procedure
+        begin
+          if not FToken.IsAlive then
+          // PRIMA cosa da fare, prima di toccare qualsiasi campo o controllo
+          if not LToken.IsAlive then
+            exit;
+
+          BtnDeleteOlds.Enabled := True;
+
+  Ran 1 shell command
+
+Ho corretto un errore in Frame.Service, che poteva far leggere memoria già liberata. Il progetto compila. Il comportamento a programma avviato non l'ho provato.
+
+Il bottone Chiudi di Frame.Service
+
+È impostato correttamente: il frame non si chiude da solo, segnala la richiesta con OnCloseRequest e decide la form principale. Il frame viene solo nascosto, quindi chiuderlo mentre la cancellazione è in corso non crea problemi: la risposta arriva a un frame nascosto ma ancora esistente.
+
+Due dettagli da sapere:
+- La combo IdMacchina non si aggiorna. Viene caricata solo nel costruttore: se riapri il frame dopo che si sono aggiunte macchine nel DB, non le vedi. Inoltre la DELETE non usa la combo e cancella i record di tutte le macchine.
+- Chiusura del programma durante una cancellazione. Se chiudi il programma mentre la DELETE è in corso, TDM.DoneDB libera il driver SQLite mentre il thread lo sta ancora usando. È un caso raro, ma possibile.
+
+IAliveToken: l'idea è giusta, ma era usato male
+
+Il token serve a far sapere a una callback (TThread.Queue) se il frame esiste ancora. Funziona però solo se la closure cattura una copia locale dell'interfaccia. Tu avevi scritto:
+
+TThread.Queue(nil, procedure
+  begin
+    if not FToken.IsAlive then exit;   // FToken = Self.FToken
+
+FToken è un campo del frame. Per leggerlo la closure usa Self, quindi se il frame è già stato distrutto legge memoria liberata, cioè proprio il caso che il token doveva evitare. Ora è così:
+
+LToken := FToken;                      // prima di creare il thread
+...
+TThread.Queue(nil, procedure
+  begin
+    if not LToken.IsAlive then exit;   // non tocca il frame
+
+LToken è un riferimento all'interfaccia e tiene vivo l'oggetto token anche dopo la distruzione del frame. A quel punto IsAlive restituisce False, perché il distruttore chiama Invalidate, e la callback esce senza toccare il frame. Nel codice commentato di FrameMain l'avevi già scritto bene: Itoken := FToken; // copia locale catturata dal thread.
+
+Serve anche in FrameMain?
+
+Oggi no: in FrameMain non c'è nessun thread o task che torni a modificare l'interfaccia.
+- Notifiche del poller (valori, log, stato online/offline, regole): sono già protette in un altro modo. Il poller usa Queue(Self, …) e nel distruttore chiama TThread.RemoveQueuedEvents(Self), che cancella dalla coda le notifiche non ancora eseguite prima che il frame venga distrutto. Il frame chiama Shutdown nel suo distruttore, quindi nessuna notifica può arrivare a un frame che non esiste più.
+- Scrittura dello storico in lbl5001CaptionChange (ora commentata, "DA GESTIRE"): se usi TDM.Instance.Enqueue('INSERT ...', ...), la scrittura passa al thread di scrittura di uDB e non torna al frame. Non serve né un thread anonimo né il token. Gli errori arrivano a OnWriteError, che scrive nel log.
+
+Il token in FrameMain diventa necessario solo se aggiungi un TTask o un thread anonimo che poi aggiorna i controlli del frame con TThread.Queue(nil, …). In quel caso va usato come sopra: copia locale prima del thread, e controllo IsAlive come prima istruzione. Per adesso puoi lasciare FToken dov'è, anche se non viene usato.
+
+Se vuoi, implemento la scrittura dello storico con Enqueue. Prima però mi servono due informazioni:
+- quali variabili usare per peso totale e numero pacchi: nel vecchio codice erano lbl4005 e lbl4006, ma ora nell'ini 4006 è il contatore pesate;
+- come va calcolato Session_Id.
+
+Brewed for 59s · done 14:41
+
+● Auto now compacts near 400k tokens · /autocompact 1m to opt out
+
+recap: Stiamo costruendo la dashboard UDP Kullmann: ora fallisce senza frame se il database non si connette, e in Frame.Service il token è usato correttamente. Prossimo passo: dimmi quali variabili usare per peso, pacchi e Session_Id, così scrivo lo storico. (turn off recaps in /config)
+
+> il poller gesitsce onvalore ma non è protetto da IAliveToken , va bene ugualmente ? se chiudo applicazione non va in crash ? mi spieghi
+
+Prima di risponderti ricontrollo come FrameMain ferma il poller.
+
+  Searched for 1 pattern, read 1 file
+
+Va bene anche senza IAliveToken, e chiudendo l'applicazione non va in crash. Il problema che il token risolve, qui non può verificarsi. L'ho verificato leggendo il codice, non chiudendo il programma.
+
+Cosa risolve il token
+
+Il problema nasce quando una notifica resta in coda e viene eseguita dopo che il frame è stato distrutto:
+
+thread:      TThread.Queue(nil, procedura che aggiorna il frame)   -> entra in coda
+principale:  il frame viene distrutto
+principale:  la coda viene eseguita -> procedura su un frame che non esiste più -> crash
+
+Il token permette alla procedura di accorgersene ed uscire subito. Serve quando non hai modo di togliere dalla coda le notifiche già inviate: è il caso di TThread.Queue(nil, …) usato in Frame.Service e nei metodi ...Task di GetewayKullmann.
+
+Come funziona con il poller
+
+Il poller evita il problema in un altro modo: le notifiche pendenti vengono cancellate prima che il frame venga distrutto.
+
+1. Le notifiche sono marcate con il thread che le ha inviate. In Kullmann.Poller.pas ogni evento parte così:
+
+Queue(procedure begin if Assigned(FOnValore) then FOnValore(Self, C, V, Ok); end);
+
+È il metodo Queue di TThread, chiamato dal poller stesso. La coda registra quindi che quella notifica appartiene al thread poller, mentre con Queue(nil, …) non appartiene a nessuno.
+
+2. Alla chiusura c'è un ordine preciso, tutto nel thread principale:
+
+TFrameCp800.Destroy
+ └─ Shutdown
+     └─ FreeAndNil(FPoller)  -> TKullmannPoller.Destroy
+          1. Terminate          -> il thread smette di leggere (l'attesa viene interrotta subito)
+          2. WaitFor            -> aspetta che il thread sia finito: da qui
+                                   nessuna nuova notifica può entrare in coda
+          3. RemoveQueuedEvents(Self) -> cancella dalla coda tutte le notifiche
+                                   di quel poller non ancora eseguite
+ └─ FreeAndNil(FLabels)
+ └─ inherited  -> vengono distrutte label e controlli
+
+Quando le label vengono distrutte, il thread è fermo e la coda non contiene più niente che le riguardi. Nessun OnValore può arrivare dopo.
+
+3. Non ci sono passaggi intermedi rischiosi.
+- Le notifiche in coda vengono eseguite solo nel thread principale. Anche la distruzione del frame avviene nel thread principale, quindi le due cose non possono sovrapporsi.
+- Durante WaitFor Delphi può ancora eseguire qualche notifica già in coda. Succede però quando il frame è ancora intatto, perché Shutdown è la prima istruzione del distruttore, prima di liberare FLabels e i controlli. La notifica aggiorna una label che esiste ancora.
+- Il poller usa solo Queue e mai Synchronize. Per questo WaitFor non può bloccarsi in attesa di un thread che a sua volta aspetta il thread principale.
+
+Cosa può ancora succedere alla chiusura
+
+- Attesa breve. Se in quel momento è in corso una lettura UDP, WaitFor aspetta che finisca: al massimo il timeout per il numero di tentativi più le pause, circa 0,6–0,7 s con il tuo ini, per ogni macchina. È un'attesa, non un crash.
+- Codice asincrono aggiunto nei gestori. Se dentro PollerValore o in un OnChange di una label avvii un TTask o un thread anonimo che poi torna sul frame con TThread.Queue(nil, …), quella parte non è coperta da RemoveQueuedEvents. Lì serve il token, come in Frame.Service: copia locale LToken := FToken e if not LToken.IsAlive then Exit come prima istruzione.
+
+Per gli eventi del poller il token sarebbe solo un controllo in più che non scatta mai: non serve aggiungerlo.
+
+Cogitated for 27s · done 15:15
+
+recap: Stai costruendo la dashboard Kullmann UDP; ultima domanda: gli eventi del poller sono sicuri senza IAliveToken. Sì, chiudendo non va in crash. Prossimo passo: dirmi quali variabili e Session_Id usare per scrivere lo storico. (turn off recaps in /config)
+
+> non ho capito! , prima mi spieghi la differenza tra tthread.queue e queue utilizzato in PubblicaValore ?   mi spieghi meglio in maniera semplice perchè non è necessario il IAliveToken , cioè onvalore chiama Pollervalore che gestisce anche il sender ma come viene gestito ? è FIsShuttingDown che fa uscire senza crash ?
+
+Rispondo alle tre domande, dalla più semplice.
+
+1. TThread.Queue(nil, …) e Queue(…) sono la stessa funzione
+
+Nel thread principale c'è una coda di cose da eseguire. Queue aggiunge una procedura in fondo a quella coda e torna subito. Il thread principale la eseguirà appena è libero.
+
+Ogni elemento della coda contiene due cose:
+- la procedura da eseguire;
+- chi l'ha inserita, cioè quale thread.
+
+Le due scritture cambiano solo questo secondo dato:
+
+┌─────────────────────────────────┬──────────────────────────────────────────────────────────────────────┐
+│            Scrittura            │                     Chi risulta averla inserita                      │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────────────┤
+│ TThread.Queue(nil, P)           │ nessuno (nil)                                                        │
+├─────────────────────────────────┼──────────────────────────────────────────────────────────────────────┤
+│ Queue(P) dentro TKullmannPoller │ il poller (equivale a TThread.Queue(Self, P), dove Self è il poller) │
+└─────────────────────────────────┴──────────────────────────────────────────────────────────────────────┘
+
+Dentro PubblicaValore siamo in un metodo del poller, che è un TThread. Scrivere Queue(...) vuol dire quindi TThread.Queue(Self, ...), con il poller come mittente.
+
+2. A cosa serve sapere chi l'ha inserita
+
+Esiste TThread.RemoveQueuedEvents(X), che toglie dalla coda tutte le procedure inserite da X e non ancora eseguite.
+
+Pensa a una cassetta della posta:
+- con Queue(nil, …) le lettere arrivano senza mittente: non puoi buttare via quelle di una persona sola;
+- con Queue(Self, …) ogni lettera ha scritto il mittente: puoi dire "butta via tutte le lettere del poller della Linea1".
+
+Il distruttore del poller fa proprio questo:
+
+destructor TKullmannPoller.Destroy;
+begin
+  Terminate;                          // 1. "smetti di lavorare"
+  if Started and not Finished then
+    WaitFor;                          // 2. aspetto che il thread sia davvero fermo
+  TThread.RemoveQueuedEvents(Self);   // 3. butto via le sue lettere ancora in coda
+  inherited;
+  ...
+end;
+
+Dopo il punto 2 il poller non può più spedire niente, perché è fermo. Dopo il punto 3 non c'è più niente di suo in coda. Non arriverà quindi più nessun OnValore.
+
+3. Cosa succede quando chiudi l'applicazione
+
+Tutto avviene nel thread principale, uno passo dopo l'altro:
+
+TFrameCp800.Destroy
+  1. Shutdown -> FreeAndNil(FPoller)
+        - il poller si ferma
+        - le sue notifiche in coda vengono buttate via
+  2. FreeAndNil(FLabels)
+  3. inherited -> vengono distrutte le label e il frame
+
+Quando arriviamo al passo 3, nessun OnValore è in coda e nessuno può più metterne. Non esiste un momento in cui una notifica può trovare il frame distrutto, quindi non serve chiederle "il frame è ancora vivo?". È esattamente la domanda a cui risponde IAliveToken.
+
+In Frame.Service invece il token serve, perché lì si usa TThread.Queue(nil, …): le lettere non hanno mittente e non si possono buttare via. L'unica difesa è controllare, quando la lettera viene aperta, se il destinatario esiste ancora.
+
+4. Il Sender di PollerValore
+
+OnValore è un puntatore a un metodo del frame (PollerValore). La procedura in coda fa solo:
+
+if Assigned(FOnValore) then
+  FOnValore(Self, C, V, Ok);   // Self = il poller -> arriva come Sender
+
+Sender è il poller che ha inviato il valore. Serve se più poller usano lo stesso gestore. Qui ogni frame ha il suo poller, quindi Sender è sempre il proprio e non serve per la sicurezza. La protezione viene tutta da RemoveQueuedEvents: la chiamata non avviene proprio.
+
+5. FIsShuttingDown non c'entra con il crash
+
+FIsShuttingDown serve solo a evitare che Shutdown venga eseguito due volte in contemporanea. Per esempio, se Shutdown viene chiamato da StopAllMonitors e durante l'attesa scatta di nuovo, la seconda chiamata esce subito. Tra l'altro alla fine di Shutdown torna a False.
+
+Non è lui a impedire il crash. Lo impedisce l'ordine visto sopra: prima si ferma il poller e si svuota la coda dalle sue notifiche, poi si distrugge il frame.
